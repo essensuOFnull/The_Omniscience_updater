@@ -19,6 +19,7 @@
 - Проверка последнего stable release через GitHub Releases API.
 - Безопасная подготовка конкретного release tag: clone в новый checkout или checkout в уже установленном чистом рабочем дереве.
 - Запуск Omniscience в Dev или через настроенный production EXE.
+- Удаление выбранной установленной версии Dev/Prod с подтверждением и очисткой пустой папки версии.
 - Встроенное GitHub-окно открывается только по кнопке; отдельная remote capability разрешает GitHub-странице вызывать команды установки.
 - Автоматические кнопки установки `.exe` как Prod и исходного кода как Dev.
 - Выбор буквы диска для установки по пути `${диск}:\The_Omniscience\${owner}\${repository}\${tag}\${prod|dev}`.
@@ -27,6 +28,8 @@
 - `scripts/Test-Prerequisites.ps1` — read-only проверка доступности Git, Node.js/npm, Rust/Cargo, Python, MSVC Build Tools и App Installer/winget.
 - Tauri + Vite UI с кнопками установки App Installer/winget и Microsoft Store.
 - PowerShell-установщики запускаются через `@lydell/node-pty`; окно показывает вывод PTY, но не предоставляет ввод.
+- Длительные операции Git, PowerShell и файловой системы выполняются в blocking worker и не блокируют интерфейс.
+- Во время установки Omniscience из GitHub показываются проценты загрузки и текущая фаза Git/скачивания; для Windows-компонентов используется индикатор без искусственного процента.
 - Для production-сборки `scripts/stage-tauri-resources.mjs` упаковывает Node runtime, node-pty и выбранные payload-фрагменты.
 
 Фрагменты — это входные файлы, не готовая установка. В текущем прототипе пакеты x64 устанавливаются в профиль текущего пользователя, уже установленный пакет не обновляется и не понижается. Поддержка Store зависит от версии и политики Windows.

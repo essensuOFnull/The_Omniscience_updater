@@ -45,6 +45,20 @@
           <p id="install-path-preview" class="inline-status"></p>
         </article>
 
+        <div id="installer-progress" class="installer-progress wide" data-state="idle" hidden>
+          <div
+            class="installer-progress-track"
+            role="progressbar"
+            aria-label="Выполнение установки"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuetext="Ожидание запуска"
+          >
+            <div class="installer-progress-indicator"></div>
+          </div>
+          <p id="installer-progress-label" class="inline-status installer-progress-label">Ожидание запуска</p>
+        </div>
+
         <article class="panel wide">
           <div class="panel-heading">
             <div>
@@ -59,6 +73,9 @@
           <h3 class="installed-heading">Установленные версии</h3>
           <div id="installed-versions" class="installed-versions" role="radiogroup" aria-label="Установленные версии">
             <p class="inline-status">Загрузка списка…</p>
+          </div>
+          <div class="installed-version-actions">
+            <button id="delete-version" type="button" class="danger small" disabled>Удалить выбранную версию</button>
           </div>
         </article>
       </section>

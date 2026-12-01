@@ -9,6 +9,10 @@ const hint = document.querySelector('#log-hint');
 const installerButtons = [...document.querySelectorAll('button[data-action]')];
 const stopOmniscienceButton = document.querySelector('#stop-omniscience');
 const startupButton = document.querySelector('#add-omniscience-startup');
+const deleteVersionButton = document.querySelector('#delete-version');
+const installerProgress = document.querySelector('#installer-progress');
+const installerProgressTrack = document.querySelector('.installer-progress-track');
+const installerProgressLabel = document.querySelector('#installer-progress-label');
 const logQueue = [];
 const logFlushIntervalMs = 50;
 const logFlushCharLimit = 65536;
@@ -39,9 +43,33 @@ function setBusy(isBusy, label = 'Готово') {
   for (const button of installerButtons) button.disabled = isBusy;
   stopOmniscienceButton.disabled = isBusy;
   startupButton.disabled = isBusy;
+  deleteVersionButton.disabled = isBusy
+    || !document.querySelector('#installed-versions input[name="installed-version"]:checked');
   document.querySelector('#launch').disabled = isBusy;
   status.textContent = isBusy ? 'Выполняется…' : label;
   status.dataset.state = isBusy ? 'busy' : label === 'Готово' ? 'idle' : 'error';
+}
+
+function setInstallerProgress(state, message, percent) {
+  installerProgress.hidden = state === 'idle';
+  installerProgress.dataset.state = state;
+  installerProgressLabel.textContent = message;
+  installerProgressTrack.setAttribute('aria-valuetext', message);
+  const indicator = installerProgress.querySelector('.installer-progress-indicator');
+  if (state === 'complete') {
+    installerProgress.dataset.mode = 'determinate';
+    indicator.style.width = '100%';
+    installerProgressTrack.setAttribute('aria-valuenow', '100');
+  } else if (state === 'running' && Number.isFinite(percent)) {
+    const value = Math.max(0, Math.min(100, percent));
+    installerProgress.dataset.mode = 'determinate';
+    indicator.style.width = `${value}%`;
+    installerProgressTrack.setAttribute('aria-valuenow', String(value));
+  } else {
+    installerProgress.dataset.mode = 'indeterminate';
+    indicator.style.width = '';
+    installerProgressTrack.removeAttribute('aria-valuenow');
+  }
 }
 
 function appendOutput(text) {
@@ -49,6 +77,11 @@ function appendOutput(text) {
   if (!output) return;
   logQueue.push(output);
   scheduleLogFlush();
+}
+
+function appendError(text) {
+  appendOutput(text);
+  scrollToLog();
 }
 
 function scrollToLog() {
@@ -237,6 +270,7 @@ function updateLaunchSummary() {
   const selected = document.querySelector('#installed-versions input[name="installed-version"]:checked');
   const launch = document.querySelector('#launch');
   startupButton.disabled = active || !selected || selected.dataset.mode !== mode;
+  deleteVersionButton.disabled = active || !selected || selected.dataset.mode !== mode;
   const summary = document.querySelector('#launch-summary');
   if (!selected || selected.dataset.mode !== mode) {
     summary.textContent = `${mode.toUpperCase()} · выберите установленную версию`;
@@ -282,6 +316,9 @@ function renderInstalledVersion(version, mode, selectedPath) {
   radio.value = version.path;
   radio.dataset.mode = mode;
   radio.dataset.title = `${version.owner}/${version.repo} · ${version.tag}`;
+  radio.dataset.owner = version.owner;
+  radio.dataset.repo = version.repo;
+  radio.dataset.tag = version.tag;
   radio.checked = version.path === selectedPath;
 
   const copy = document.createElement('span');
@@ -302,7 +339,7 @@ function renderInstalledVersion(version, mode, selectedPath) {
     try {
       await persistManagerState(update);
     } catch (error) {
-      appendOutput(`\nНе удалось выбрать версию: ${String(error)}\n`);
+      appendError(`\nНе удалось выбрать версию: ${String(error)}\n`);
       await loadInstalledVersions();
     }
   });
@@ -404,17 +441,43 @@ await listen('installed-version-changed', async () => {
     document.querySelector(`input[name="mode"][value="${managerState.mode}"]`).checked = true;
     await loadInstalledVersions();
   } catch (error) {
-    appendOutput(`\nНе удалось обновить список установок: ${String(error)}\n`);
+    appendError(`\nНе удалось обновить список установок: ${String(error)}\n`);
   }
 });
 
 await listen('installer-finished', (event) => {
   const { success, exitCode } = event.payload;
   setBusy(false, success ? 'Установка завершена' : `Ошибка (код ${exitCode})`);
+  setInstallerProgress(
+    success ? 'complete' : 'error',
+    success ? 'Установка завершена' : `Ошибка установки (код ${exitCode})`,
+  );
   hint.textContent = success ? 'Процесс PowerShell завершён' : 'Проверьте журнал и ограничения Windows';
   appendOutput(success
     ? '\n\nОперация завершена.\n'
     : `\n\nОперация завершилась с ошибкой (код ${exitCode}).\n`);
+  if (!success) scrollToLog();
+});
+
+await listen('omniscience-install-progress', (event) => {
+  const { state: progressState, message, percent } = event.payload;
+  const isRunning = progressState === 'running';
+  const succeeded = progressState === 'complete';
+  setBusy(isRunning, succeeded ? 'Установка Omniscience завершена' : 'Ошибка установки Omniscience');
+  setInstallerProgress(progressState, message, percent);
+  hint.textContent = isRunning
+    ? message
+    : succeeded
+      ? 'Установка Omniscience завершена'
+      : 'Проверьте журнал установки';
+  if (!isRunning) updateLaunchSummary();
+  if (succeeded) {
+    appendOutput(`\n${message}\n`);
+  } else if (isRunning) {
+    appendOutput(`${message}\n`);
+  } else {
+    appendError(`\n${message}\n`);
+  }
 });
 
 await listen('dev-setup-finished', async (event) => {
@@ -425,6 +488,7 @@ await listen('dev-setup-finished', async (event) => {
     : 'Проверьте журнал и установку требуемых инструментов';
   appendOutput(`\n${message}\n`);
   if (success) await checkPrerequisites();
+  else scrollToLog();
 });
 
 await listen('dev-process-finished', (event) => {
@@ -435,6 +499,7 @@ await listen('dev-process-finished', (event) => {
   appendOutput(error
     ? `\nПроцесс Dev не смог завершиться корректно: ${error}\n`
     : `\nПроцесс Dev завершился с кодом ${exitCode}.\n`);
+  if (!success || error) scrollToLog();
 });
 
 for (const button of installerButtons) {
@@ -442,30 +507,53 @@ for (const button of installerButtons) {
     if (active) return;
     const action = button.dataset.action;
     clearLogOutput();
-  scrollToLog();
     hint.textContent = action === 'winget'
       ? 'Подготовка App Installer'
       : 'Подготовка Microsoft Store';
     setBusy(true);
+    setInstallerProgress('running', 'Установка выполняется; точный процент недоступен.');
     appendOutput('Запуск PowerShell…\n');
     try {
       await invoke('start_install', { action });
     } catch (error) {
       setBusy(false, 'Не удалось запустить');
+      setInstallerProgress('error', `Не удалось запустить установку: ${String(error)}`);
       hint.textContent = 'Проверьте файлы приложения и журнал ошибки';
-      appendOutput(`\nОшибка запуска: ${String(error)}\n`);
+      appendError(`\nОшибка запуска: ${String(error)}\n`);
     }
   });
 }
 
 document.querySelector('#check-prerequisites').addEventListener('click', checkPrerequisites);
+deleteVersionButton.addEventListener('click', async () => {
+  const selected = document.querySelector('#installed-versions input[name="installed-version"]:checked');
+  if (!selected || active) return;
+
+  const { mode, owner, repo, tag, title } = selected.dataset;
+  if (!window.confirm(`Удалить установленную версию ${title} (${mode.toUpperCase()})?\nБудут удалены её файлы.`)) {
+    return;
+  }
+
+  setBusy(true);
+  hint.textContent = 'Удаление выбранной версии';
+  appendOutput(`Удаление ${title} (${mode.toUpperCase()})…\n`);
+  try {
+    await invoke('delete_installed_version', { owner, repo, tag, mode });
+    appendOutput(`Версия ${title} удалена.\n`);
+    setBusy(false);
+    updateLaunchSummary();
+  } catch (error) {
+    setBusy(false, 'Ошибка удаления');
+    appendError(`\nНе удалось удалить версию ${title}: ${String(error)}\n`);
+  }
+});
 for (const radio of document.querySelectorAll('input[name="mode"]')) {
   radio.addEventListener('change', async () => {
     try {
       await persistManagerState({ mode: radio.value });
       await loadInstalledVersions();
     } catch (error) {
-      appendOutput(`\nНе удалось изменить режим: ${String(error)}\n`);
+      appendError(`\nНе удалось изменить режим: ${String(error)}\n`);
     }
   });
 }
@@ -475,33 +563,30 @@ document.querySelector('#drive-letter').addEventListener('change', async () => {
     await saveState();
     await loadInstalledVersions();
   } catch (error) {
-    appendOutput(`\nНе удалось сохранить диск установки: ${String(error)}\n`);
+    appendError(`\nНе удалось сохранить диск установки: ${String(error)}\n`);
   }
 });
 document.querySelector('#open-github').addEventListener('click', async () => {
   const url = document.querySelector('#github-url').value.trim();
-  scrollToLog();
   appendOutput(`\nОткрытие GitHub: ${url || '(адрес не указан)'}\n`);
   try {
     await saveState();
     const opened = await invoke('open_github_browser', { url });
     document.querySelector('#github-url').value = opened;
   } catch (error) {
-    appendOutput(`\nНе удалось открыть браузер: ${String(error)}\n`);
+    appendError(`\nНе удалось открыть браузер: ${String(error)}\n`);
   }
 });
 document.querySelector('#open-github-devtools').addEventListener('click', async () => {
-  scrollToLog();
   try {
     await invoke('open_github_devtools');
   } catch (error) {
-    appendOutput(`\nНе удалось открыть DevTools: ${String(error)}\n`);
+    appendError(`\nНе удалось открыть DevTools: ${String(error)}\n`);
   }
 });
 
 document.querySelector('#launch').addEventListener('click', async () => {
   const isDev = selectedMode() === 'dev';
-  scrollToLog();
   setBusy(true, isDev ? 'Подготовка Dev' : 'Запуск Omniscience');
   try {
     if (!document.querySelector('#installed-versions input[name="installed-version"]:checked')) {
@@ -513,13 +598,12 @@ document.querySelector('#launch').addEventListener('click', async () => {
     if (!isDev) setBusy(false);
   } catch (error) {
     setBusy(false, 'Ошибка запуска');
-    appendOutput(`\nНе удалось запустить: ${String(error)}\n`);
+    appendError(`\nНе удалось запустить: ${String(error)}\n`);
   }
 });
 
 stopOmniscienceButton.addEventListener('click', async () => {
   if (active) return;
-  scrollToLog();
   setBusy(true, 'Завершение Omniscience');
   try {
     const stoppedCount = await invoke('stop_all_omniscience');
@@ -531,13 +615,12 @@ stopOmniscienceButton.addEventListener('click', async () => {
     setBusy(false);
   } catch (error) {
     setBusy(false, 'Ошибка завершения');
-    appendOutput(`\nНе удалось завершить Omniscience: ${String(error)}\n`);
+    appendError(`\nНе удалось завершить Omniscience: ${String(error)}\n`);
   }
 });
 
 startupButton.addEventListener('click', async () => {
   if (active) return;
-  scrollToLog();
   setBusy(true, 'Добавление в автозагрузку');
   try {
     await saveState();
@@ -546,7 +629,7 @@ startupButton.addEventListener('click', async () => {
     setBusy(false);
   } catch (error) {
     setBusy(false, 'Ошибка автозагрузки');
-    appendOutput(`\nНе удалось добавить Omniscience в автозагрузку: ${String(error)}\n`);
+    appendError(`\nНе удалось добавить Omniscience в автозагрузку: ${String(error)}\n`);
   }
 });
 

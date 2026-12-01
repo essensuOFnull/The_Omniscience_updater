@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-installed-version"
+description = "Enables the delete_installed_version command without any pre-configured scope."
+commands.allow = ["delete_installed_version"]
+
+[[permission]]
+identifier = "deny-delete-installed-version"
+description = "Denies the delete_installed_version command without any pre-configured scope."
+commands.deny = ["delete_installed_version"]

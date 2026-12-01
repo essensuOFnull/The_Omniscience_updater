@@ -3,3 +3,7 @@ dist/
 src-tauri/target/
 src-tauri/resources/generated/
 src-tauri/resources/portable/
+!src-tauri/resources/
+!src-tauri/resources/generated/
+!src-tauri/resources/generated/updater/
+!src-tauri/resources/generated/updater/README.txt

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -28,6 +28,15 @@ use tauri::{
 #[derive(Default)]
 struct InstallerState {
     running: Arc<AtomicBool>,
+    omniscience_progress: Arc<Mutex<OmniscienceInstallProgress>>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OmniscienceInstallProgress {
+    state: String,
+    message: String,
+    percent: Option<u8>,
 }
 
 #[derive(Serialize, Clone)]
@@ -149,6 +158,16 @@ fn append_output_log(app: &AppHandle, text: &str) -> Result<(), String> {
         .map_err(|error| format!("Не удалось открыть {}: {error}", path.display()))?;
     file.write_all(text.as_bytes())
         .map_err(|error| format!("Не удалось записать {}: {error}", path.display()))
+}
+
+async fn run_blocking<T, F>(operation: &'static str, task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|error| format!("Не удалось выполнить задачу «{operation}»: {error}"))?
 }
 
 fn emit_installed_version_changed(app: &AppHandle) -> Result<(), String> {
@@ -367,6 +386,65 @@ fn scan_installed_versions(root: &Path, mode: &str) -> Result<Vec<InstalledVersi
     Ok(installed)
 }
 
+fn remove_installed_version(
+    root: &Path,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+    mode: &str,
+) -> Result<Vec<InstalledVersion>, String> {
+    let installed = scan_installed_versions(root, mode)?;
+    let matching: Vec<InstalledVersion> = installed
+        .into_iter()
+        .filter(|version| version.owner == owner && version.repo == repo && version.tag == tag)
+        .collect();
+    if matching.is_empty() {
+        return Err("Выбранная установленная версия не найдена.".to_string());
+    }
+
+    let directory = root
+        .join(sanitize_path_component(owner)?)
+        .join(sanitize_path_component(repo)?)
+        .join(sanitize_path_component(tag)?)
+        .join(mode);
+    if !path_is_directory(&directory)? {
+        return Err(format!(
+            "Каталог выбранной версии не найден: {}",
+            directory.display()
+        ));
+    }
+    let version_directory = directory.parent().ok_or_else(|| {
+        format!(
+            "Не удалось определить каталог версии для {}",
+            directory.display()
+        )
+    })?;
+    fs::remove_dir_all(&directory)
+        .map_err(|error| format!("Не удалось удалить {}: {error}", directory.display()))?;
+    let mut remaining = fs::read_dir(version_directory).map_err(|error| {
+        format!(
+            "Не удалось проверить {}: {error}",
+            version_directory.display()
+        )
+    })?;
+    if let Some(entry) = remaining.next() {
+        entry.map_err(|error| {
+            format!(
+                "Не удалось проверить содержимое {}: {error}",
+                version_directory.display()
+            )
+        })?;
+    } else {
+        fs::remove_dir(version_directory).map_err(|error| {
+            format!(
+                "Не удалось удалить пустую папку версии {}: {error}",
+                version_directory.display()
+            )
+        })?;
+    }
+    Ok(matching)
+}
+
 fn run_capture(
     program: &Path,
     args: &[&str],
@@ -394,6 +472,129 @@ fn run_capture(
         text.push_str(&stderr);
     }
     Ok((exit_code == 0, exit_code, text))
+}
+
+fn progress_percent(line: &str) -> Option<u8> {
+    let percent_index = line.find('%')?;
+    let before_percent = &line[..percent_index];
+    let number_start = before_percent
+        .rfind(|character: char| !character.is_ascii_digit() && character != '.')
+        .map_or(0, |index| index + 1);
+    let percent = before_percent[number_start..].parse::<f32>().ok()?;
+    (0.0..=100.0)
+        .contains(&percent)
+        .then_some(percent.round() as u8)
+}
+
+fn install_progress_phase<'a>(line: &str, fallback: &'a str) -> &'a str {
+    if line.contains("Receiving objects") {
+        "Получение файлов"
+    } else if line.contains("Resolving deltas") {
+        "Обработка файлов"
+    } else if line.contains("Counting objects") {
+        "Подсчёт файлов"
+    } else if line.contains("Compressing objects") {
+        "Подготовка файлов"
+    } else {
+        fallback
+    }
+}
+
+fn emit_omniscience_install_progress(
+    app: &AppHandle,
+    progress: &Arc<Mutex<OmniscienceInstallProgress>>,
+    state: &str,
+    message: String,
+    percent: Option<u8>,
+) {
+    let update = OmniscienceInstallProgress {
+        state: state.to_string(),
+        message,
+        percent,
+    };
+    *progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = update.clone();
+    let _ = app.emit("omniscience-install-progress", update);
+}
+
+fn run_capture_with_progress(
+    app: &AppHandle,
+    progress: &Arc<Mutex<OmniscienceInstallProgress>>,
+    program: &Path,
+    args: &[&str],
+    current_dir: Option<&Path>,
+    mode_label: &str,
+    phase: &str,
+) -> Result<(bool, i32, String), String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(directory) = current_dir {
+        command.current_dir(directory);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start {}: {error}", program.display()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("Could not capture progress from {}.", program.display()))?;
+    let app = app.clone();
+    let progress = Arc::clone(progress);
+    let mode_label = mode_label.to_string();
+    let phase = phase.to_string();
+    let stderr_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut output = Vec::new();
+        let mut record = Vec::new();
+        loop {
+            let bytes_read = reader.read_until(b'\r', &mut record)?;
+            if bytes_read == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&record);
+            for line in text.split(|character| character == '\r' || character == '\n') {
+                if let Some(percent) = progress_percent(line) {
+                    let current_phase = install_progress_phase(line, &phase);
+                    emit_omniscience_install_progress(
+                        &app,
+                        &progress,
+                        "running",
+                        format!(
+                            "Установка Omniscience ({mode_label}): {current_phase} — {percent}%"
+                        ),
+                        Some(percent),
+                    );
+                }
+            }
+            output.extend_from_slice(&record);
+            record.clear();
+        }
+        Ok::<_, std::io::Error>(output)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("Could not wait for {}: {error}", program.display()))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| format!("Progress reader for {} failed.", program.display()))?
+        .map_err(|error| {
+            format!(
+                "Could not read {} progress output: {error}",
+                program.display()
+            )
+        })?;
+    let exit_code = status.code().unwrap_or(1);
+    Ok((
+        status.success(),
+        exit_code,
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
 }
 
 fn github_injection_script() -> String {
@@ -437,12 +638,52 @@ fn github_injection_script() -> String {
     button.style.cssText = 'margin-left:10px;padding:5px 8px;border:1px solid #6e7681;border-radius:6px;background:#238636;color:#fff;font-size:12px;cursor:pointer;';
     const status = document.createElement('span');
     status.style.cssText = 'margin-left:6px;color:#8b949e;font-size:12px;';
+    const progress = document.createElement('progress');
+    progress.max = 100;
+    progress.setAttribute('aria-label', `Установка Omniscience ${mode.toUpperCase()}`);
+    progress.style.cssText = 'display:none;width:110px;height:8px;margin-left:8px;vertical-align:middle;accent-color:#238636;';
+    let progressTimer;
+    let progressPolling = false;
+    async function refreshProgress() {
+      if (progressPolling) return;
+      progressPolling = true;
+      try {
+        const update = await invoke('get_omniscience_install_progress');
+        if (update.state === 'running') {
+          progress.style.display = 'inline-block';
+          if (typeof update.percent === 'number') progress.value = update.percent;
+          else progress.removeAttribute('value');
+          status.textContent = update.message;
+        } else if (update.state === 'complete') {
+          progress.style.display = 'inline-block';
+          progress.value = 100;
+          status.textContent = 'Установлена';
+          clearInterval(progressTimer);
+        } else if (update.state === 'error') {
+          progress.style.display = 'none';
+          status.textContent = 'Ошибка установки';
+          status.title = update.message;
+          clearInterval(progressTimer);
+        }
+      } catch (error) {
+        clearInterval(progressTimer);
+        status.textContent = 'Не удалось получить прогресс установки';
+        status.title = String(error);
+      } finally {
+        progressPolling = false;
+      }
+    }
     button.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();
       button.disabled = true;
       button.textContent = 'Установка…';
       status.textContent = '';
+      progress.removeAttribute('value');
+      progress.dataset.state = 'running';
+      progress.style.accentColor = '#238636';
+      progress.style.display = 'inline-block';
+      progressTimer = setInterval(() => { void refreshProgress(); }, 200);
       try {
         await invoke('install_github_artifact', {
           owner: info.owner,
@@ -456,19 +697,26 @@ fn github_injection_script() -> String {
             ? decodeURIComponent(link.pathname.split('/').pop() || 'Omniscience.exe')
             : 'source'
         });
+        progress.value = 100;
+        progress.dataset.state = 'complete';
         button.dataset.installed = 'true';
         button.textContent = 'Переустановить';
         status.textContent = 'Установлена';
       } catch (error) {
+        progress.value = 100;
+        progress.dataset.state = 'error';
+        progress.style.accentColor = '#cf222e';
         button.textContent = button.dataset.installed === 'true' ? 'Переустановить' : installLabel;
         status.textContent = 'Ошибка установки';
         status.title = String(error);
       } finally {
+        clearInterval(progressTimer);
         button.disabled = false;
       }
     });
     link.insertAdjacentElement('afterend', button);
     button.insertAdjacentElement('afterend', status);
+    status.insertAdjacentElement('afterend', progress);
 
     (async () => {
       try {
@@ -630,8 +878,70 @@ fn open_github_devtools(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn install_github_artifact(
+async fn install_github_artifact(
     app: AppHandle,
+    state: State<'_, InstallerState>,
+    owner: String,
+    repo: String,
+    tag: String,
+    mode: String,
+    asset_url: String,
+    asset_name: String,
+) -> Result<String, String> {
+    let running = Arc::clone(&state.running);
+    if running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("Другая установка или операция уже выполняется.".to_string());
+    }
+
+    let progress = Arc::clone(&state.omniscience_progress);
+    let mode_label = if mode == "prod" { "Prod" } else { "Dev" };
+    emit_omniscience_install_progress(
+        &app,
+        &progress,
+        "running",
+        format!("Установка Omniscience ({mode_label})…"),
+        None,
+    );
+    let progress_app = app.clone();
+    let operation_progress = Arc::clone(&progress);
+    let result = run_blocking("установка релиза GitHub", move || {
+        install_github_artifact_blocking(
+            app,
+            operation_progress,
+            owner,
+            repo,
+            tag,
+            mode,
+            asset_url,
+            asset_name,
+        )
+    })
+    .await;
+    running.store(false, Ordering::Release);
+
+    let (progress_state, message) = match &result {
+        Ok(_) => (
+            "complete",
+            format!("Установка Omniscience ({mode_label}) завершена."),
+        ),
+        Err(error) => ("error", format!("Ошибка установки Omniscience: {error}")),
+    };
+    emit_omniscience_install_progress(
+        &progress_app,
+        &progress,
+        progress_state,
+        message,
+        result.is_ok().then_some(100),
+    );
+    result
+}
+
+fn install_github_artifact_blocking(
+    app: AppHandle,
+    progress: Arc<Mutex<OmniscienceInstallProgress>>,
     owner: String,
     repo: String,
     tag: String,
@@ -645,6 +955,7 @@ fn install_github_artifact(
     if mode != "prod" && mode != "dev" {
         return Err("Тип установки должен быть prod или dev.".to_string());
     }
+    let mode_label = if mode == "prod" { "Prod" } else { "Dev" };
 
     let destination = installation_root(&app, &owner, &repo, &tag, &mode)?;
     fs::create_dir_all(&destination)
@@ -672,10 +983,22 @@ fn install_github_artifact(
             if status.0 && !status.2.trim().is_empty() {
                 return Err("Dev-копия содержит изменения. Она не была сброшена.".to_string());
             }
-            run_capture(
+            run_capture_with_progress(
+                &app,
+                &progress,
                 &git,
-                &["-C", &directory, "fetch", "--tags", "--prune", "origin"],
+                &[
+                    "-C",
+                    &directory,
+                    "fetch",
+                    "--progress",
+                    "--tags",
+                    "--prune",
+                    "origin",
+                ],
                 None,
+                mode_label,
+                "Загрузка исходников",
             )?;
             let checkout = run_capture(
                 &git,
@@ -697,10 +1020,13 @@ fn install_github_artifact(
                 return Err(format!("Каталог Dev не пуст: {}", destination.display()));
             }
             let git = PathBuf::from("git");
-            let clone = run_capture(
+            let clone = run_capture_with_progress(
+                &app,
+                &progress,
                 &git,
                 &[
                     "clone",
+                    "--progress",
                     "--branch",
                     &tag,
                     "--single-branch",
@@ -708,6 +1034,8 @@ fn install_github_artifact(
                     &destination.to_string_lossy(),
                 ],
                 None,
+                mode_label,
+                "Загрузка исходников",
             )?;
             if !clone.0 {
                 return Err(format!("Не удалось клонировать tag {tag}: {}", clone.2));
@@ -733,10 +1061,13 @@ fn install_github_artifact(
     }
     let executable = destination.join(asset_name);
     let curl = PathBuf::from("curl.exe");
-    let download = run_capture(
+    let download = run_capture_with_progress(
+        &app,
+        &progress,
         &curl,
         &[
             "-fL",
+            "--progress-bar",
             "--retry",
             "3",
             "--max-time",
@@ -746,6 +1077,8 @@ fn install_github_artifact(
             parsed.as_str(),
         ],
         None,
+        mode_label,
+        "Загрузка файла",
     )?;
     if !download.0 {
         return Err(format!("Не удалось скачать EXE: {}", download.2));
@@ -775,14 +1108,98 @@ fn get_output_log_path(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn list_installed_versions(app: AppHandle, mode: String) -> Result<Vec<InstalledVersion>, String> {
+async fn list_installed_versions(
+    app: AppHandle,
+    mode: String,
+) -> Result<Vec<InstalledVersion>, String> {
+    run_blocking(
+        "поиск установленных версий",
+        move || list_installed_versions_blocking(app, mode),
+    )
+    .await
+}
+
+fn list_installed_versions_blocking(
+    app: AppHandle,
+    mode: String,
+) -> Result<Vec<InstalledVersion>, String> {
     let state = load_state(&app);
     let root = installation_base(&state.drive_letter)?;
     scan_installed_versions(&root, &mode)
 }
 
 #[tauri::command]
-fn is_github_artifact_installed(
+fn get_omniscience_install_progress(
+    state: State<'_, InstallerState>,
+) -> OmniscienceInstallProgress {
+    state
+        .omniscience_progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[tauri::command]
+async fn delete_installed_version(
+    app: AppHandle,
+    owner: String,
+    repo: String,
+    tag: String,
+    mode: String,
+) -> Result<(), String> {
+    run_blocking("удаление версии", move || {
+        delete_installed_version_blocking(app, owner, repo, tag, mode)
+    })
+    .await
+}
+
+fn delete_installed_version_blocking(
+    app: AppHandle,
+    owner: String,
+    repo: String,
+    tag: String,
+    mode: String,
+) -> Result<(), String> {
+    let mut state = load_state(&app);
+    let root = installation_base(&state.drive_letter)?;
+    let selected_path = if mode == "dev" {
+        &state.source_directory
+    } else {
+        &state.production_executable
+    };
+    let removed = remove_installed_version(&root, &owner, &repo, &tag, &mode)?;
+
+    if removed
+        .iter()
+        .any(|version| version.path.eq_ignore_ascii_case(selected_path))
+    {
+        if mode == "dev" {
+            state.source_directory.clear();
+        } else {
+            state.production_executable.clear();
+        }
+        save_state(&app, &state)?;
+    }
+
+    emit_installed_version_changed(&app)
+}
+
+#[tauri::command]
+async fn is_github_artifact_installed(
+    app: AppHandle,
+    owner: String,
+    repo: String,
+    tag: String,
+    mode: String,
+    asset_name: String,
+) -> Result<bool, String> {
+    run_blocking("проверка файла релиза", move || {
+        is_github_artifact_installed_blocking(app, owner, repo, tag, mode, asset_name)
+    })
+    .await
+}
+
+fn is_github_artifact_installed_blocking(
     app: AppHandle,
     owner: String,
     repo: String,
@@ -836,7 +1253,15 @@ fn set_manager_state(
 }
 
 #[tauri::command]
-fn check_prerequisites(_app: AppHandle) -> Result<Value, String> {
+async fn check_prerequisites() -> Result<Value, String> {
+    run_blocking(
+        "проверка системных требований",
+        check_prerequisites_blocking,
+    )
+    .await
+}
+
+fn check_prerequisites_blocking() -> Result<Value, String> {
     let root = project_root()?;
     let script = root.join("scripts").join("Test-Prerequisites.ps1");
     if !script.is_file() {
@@ -870,7 +1295,24 @@ fn check_prerequisites(_app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn inspect_source(source_directory: String) -> SourceStatus {
+async fn inspect_source(source_directory: String) -> SourceStatus {
+    match tauri::async_runtime::spawn_blocking(move || inspect_source_blocking(source_directory))
+        .await
+    {
+        Ok(status) => status,
+        Err(error) => SourceStatus {
+            exists: false,
+            is_git_repo: false,
+            branch: None,
+            commit: None,
+            tag: None,
+            dirty_tracked: false,
+            status: format!("Не удалось выполнить проверку исходников: {error}"),
+        },
+    }
+}
+
+fn inspect_source_blocking(source_directory: String) -> SourceStatus {
     let directory = PathBuf::from(source_directory.trim());
     if !directory.is_dir() {
         return SourceStatus {
@@ -980,7 +1422,14 @@ fn inspect_source(source_directory: String) -> SourceStatus {
 }
 
 #[tauri::command]
-fn prepare_release(app: AppHandle, tag: String) -> Result<SourceStatus, String> {
+async fn prepare_release(app: AppHandle, tag: String) -> Result<SourceStatus, String> {
+    run_blocking("подготовка release", move || {
+        prepare_release_blocking(app, tag)
+    })
+    .await
+}
+
+fn prepare_release_blocking(app: AppHandle, tag: String) -> Result<SourceStatus, String> {
     let tag = tag.trim();
     if tag.is_empty() {
         return Err("Укажите release tag.".to_string());
@@ -1064,11 +1513,27 @@ fn prepare_release(app: AppHandle, tag: String) -> Result<SourceStatus, String> 
         }
     }
 
-    Ok(inspect_source(directory.to_string_lossy().to_string()))
+    Ok(inspect_source_blocking(
+        directory.to_string_lossy().to_string(),
+    ))
 }
 
 #[tauri::command]
-fn check_latest_release() -> ReleaseStatus {
+async fn check_latest_release() -> ReleaseStatus {
+    match tauri::async_runtime::spawn_blocking(check_latest_release_blocking).await {
+        Ok(status) => status,
+        Err(error) => ReleaseStatus {
+            available: false,
+            tag: None,
+            name: None,
+            published_at: None,
+            url: None,
+            error: Some(format!("Не удалось проверить GitHub release: {error}")),
+        },
+    }
+}
+
+fn check_latest_release_blocking() -> ReleaseStatus {
     let curl = PathBuf::from("curl.exe");
     let args = [
         "-fsSL",
@@ -1825,10 +2290,18 @@ fn stop_all_omniscience_processes_for_state(state: &ManagerState) -> Result<usiz
 }
 
 #[tauri::command]
-fn launch_omniscience(
+async fn launch_omniscience(
     app: AppHandle,
     installer_state: State<'_, InstallerState>,
 ) -> Result<String, String> {
+    let running = Arc::clone(&installer_state.running);
+    run_blocking("запуск Omniscience", move || {
+        launch_omniscience_blocking(app, running)
+    })
+    .await
+}
+
+fn launch_omniscience_blocking(app: AppHandle, running: Arc<AtomicBool>) -> Result<String, String> {
     let state = load_state(&app);
     let development_directory = if state.mode == "dev" {
         let directory = PathBuf::from(state.source_directory.trim());
@@ -1843,7 +2316,6 @@ fn launch_omniscience(
         }
         None
     };
-    let running = installer_state.running.clone();
     if running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -1859,9 +2331,10 @@ fn launch_omniscience(
     };
     if let Some(directory) = development_directory {
         let app_handle = app.clone();
+        let running_for_thread = Arc::clone(&running);
         thread::spawn(move || {
             let result = launch_dev(&app_handle, &directory);
-            running.store(false, Ordering::Release);
+            running_for_thread.store(false, Ordering::Release);
             let (success, message) = match result {
                 Ok(()) => (true, "Dev запущен.".to_string()),
                 Err(error) => (false, error),
@@ -1894,16 +2367,30 @@ fn launch_omniscience(
 }
 
 #[tauri::command]
-fn stop_all_omniscience(state: State<'_, InstallerState>, app: AppHandle) -> Result<usize, String> {
-    if state
-        .running
+async fn stop_all_omniscience(
+    state: State<'_, InstallerState>,
+    app: AppHandle,
+) -> Result<usize, String> {
+    let running = Arc::clone(&state.running);
+    run_blocking(
+        "завершение процессов Omniscience",
+        move || stop_all_omniscience_blocking(running, app),
+    )
+    .await
+}
+
+fn stop_all_omniscience_blocking(
+    running: Arc<AtomicBool>,
+    app: AppHandle,
+) -> Result<usize, String> {
+    if running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return Err("Подготовка или установка уже выполняется.".to_string());
     }
     let result = stop_all_omniscience_processes_for_state(&load_state(&app));
-    state.running.store(false, Ordering::Release);
+    running.store(false, Ordering::Release);
     result
 }
 
@@ -2014,7 +2501,14 @@ try {{
 }
 
 #[tauri::command]
-fn add_omniscience_to_startup(app: AppHandle) -> Result<String, String> {
+async fn add_omniscience_to_startup(app: AppHandle) -> Result<String, String> {
+    run_blocking("настройка автозагрузки", move || {
+        add_omniscience_to_startup_blocking(app)
+    })
+    .await
+}
+
+fn add_omniscience_to_startup_blocking(app: AppHandle) -> Result<String, String> {
     let state = load_state(&app);
     let (target, arguments, working_directory, startup_script) = match state.mode.as_str() {
         "dev" => {
@@ -2376,9 +2870,21 @@ fn production_resource_directory(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn start_install(
+async fn start_install(
     app: AppHandle,
     state: State<'_, InstallerState>,
+    action: String,
+) -> Result<(), String> {
+    let running = Arc::clone(&state.running);
+    run_blocking("запуск установщика", move || {
+        start_install_blocking(app, running, action)
+    })
+    .await
+}
+
+fn start_install_blocking(
+    app: AppHandle,
+    running: Arc<AtomicBool>,
     action: String,
 ) -> Result<(), String> {
     let script_name = match action.as_str() {
@@ -2429,8 +2935,7 @@ fn start_install(
         ));
     }
 
-    if state
-        .running
+    if running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -2448,7 +2953,7 @@ fn start_install(
     {
         Ok(child) => child,
         Err(error) => {
-            state.running.store(false, Ordering::Release);
+            running.store(false, Ordering::Release);
             return Err(format!(
                 "Could not start the bundled installer host: {error}"
             ));
@@ -2458,13 +2963,13 @@ fn start_install(
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            state.running.store(false, Ordering::Release);
+            running.store(false, Ordering::Release);
             return Err("Installer host did not provide an output stream.".to_string());
         }
     };
     let stderr = child.stderr.take();
     let app_handle = app.clone();
-    let running = Arc::clone(&state.running);
+    let running = Arc::clone(&running);
 
     thread::spawn(move || {
         let stderr_thread = stderr.map(|stderr| {
@@ -2518,6 +3023,8 @@ pub fn run() {
             get_output_log_path,
             set_manager_state,
             list_installed_versions,
+            get_omniscience_install_progress,
+            delete_installed_version,
             check_prerequisites,
             inspect_source,
             prepare_release,
@@ -2539,8 +3046,9 @@ pub fn run() {
 mod tests {
     use super::{
         ManagerState, PORTABLE_RESOURCE_ARCHIVE_MAGIC, PORTABLE_RESOURCE_TRAILER_MAGIC,
-        dev_startup_script, locate_portable_resource_archive, node_is_compatible,
-        omniscience_executable_paths_in_root, scan_installed_versions, shortcut_compatible_path,
+        dev_startup_script, install_progress_phase, locate_portable_resource_archive,
+        node_is_compatible, omniscience_executable_paths_in_root, progress_percent,
+        remove_installed_version, scan_installed_versions, shortcut_compatible_path,
         tauri_dev_config, unpack_portable_resource_archive,
     };
     use std::{
@@ -2581,6 +3089,26 @@ mod tests {
         archive.extend_from_slice(path);
         archive.extend_from_slice(contents);
         archive
+    }
+
+    #[test]
+    fn install_progress_parser_reads_curl_and_git_percentages() {
+        assert_eq!(progress_percent("  42.6%"), Some(43));
+        assert_eq!(progress_percent("Receiving objects:  22% (2/9)"), Some(22));
+        assert_eq!(
+            install_progress_phase("Receiving objects: 22%", "Загрузка файла"),
+            "Получение файлов"
+        );
+        assert_eq!(
+            install_progress_phase("  42.6%", "Загрузка файла"),
+            "Загрузка файла"
+        );
+    }
+
+    #[test]
+    fn install_progress_parser_rejects_missing_or_invalid_percentages() {
+        assert_eq!(progress_percent("Resolving deltas: 2/4"), None);
+        assert_eq!(progress_percent("Receiving objects: 120%"), None);
     }
 
     #[test]
@@ -2656,6 +3184,52 @@ mod tests {
             prod_versions[0].path,
             prod.join("app.exe").to_string_lossy().to_string()
         );
+    }
+
+    #[test]
+    fn remove_installed_version_deletes_only_the_selected_mode() {
+        let root = TestRoot::new();
+        let dev = root.0.join("owner").join("repo").join("v1").join("dev");
+        fs::create_dir_all(dev.join(".git")).unwrap();
+        fs::write(dev.join("package.json"), "{}").unwrap();
+        let prod = root.0.join("owner").join("repo").join("v1").join("prod");
+        fs::create_dir_all(&prod).unwrap();
+        fs::write(prod.join("app.exe"), b"").unwrap();
+
+        let removed = remove_installed_version(&root.0, "owner", "repo", "v1", "dev").unwrap();
+
+        assert_eq!(removed.len(), 1);
+        assert!(!dev.exists());
+        assert!(prod.join("app.exe").is_file());
+    }
+
+    #[test]
+    fn remove_installed_version_rejects_unknown_versions() {
+        let root = TestRoot::new();
+        let existing = root.0.join("owner").join("repo").join("v1").join("dev");
+        fs::create_dir_all(existing.join(".git")).unwrap();
+        fs::write(existing.join("package.json"), "{}").unwrap();
+
+        let error = match remove_installed_version(&root.0, "owner", "repo", "missing", "dev") {
+            Ok(_) => panic!("unknown versions must not be removed"),
+            Err(error) => error,
+        };
+
+        assert!(error.contains("не найдена"));
+        assert!(existing.is_dir());
+    }
+
+    #[test]
+    fn remove_installed_version_removes_empty_version_directory() {
+        let root = TestRoot::new();
+        let version = root.0.join("owner").join("repo").join("v1");
+        let dev = version.join("dev");
+        fs::create_dir_all(dev.join(".git")).unwrap();
+        fs::write(dev.join("package.json"), "{}").unwrap();
+
+        remove_installed_version(&root.0, "owner", "repo", "v1", "dev").unwrap();
+
+        assert!(!version.exists());
     }
 
     #[test]

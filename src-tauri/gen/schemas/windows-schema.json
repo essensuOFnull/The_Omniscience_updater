@@ -195,10 +195,22 @@
           "markdownDescription": "Enables the check_prerequisites command without any pre-configured scope."
         },
         {
+          "description": "Enables the delete_installed_version command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-installed-version",
+          "markdownDescription": "Enables the delete_installed_version command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_manager_state command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-manager-state",
           "markdownDescription": "Enables the get_manager_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_omniscience_install_progress command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-omniscience-install-progress",
+          "markdownDescription": "Enables the get_omniscience_install_progress command without any pre-configured scope."
         },
         {
           "description": "Enables the get_output_log_path command without any pre-configured scope.",
@@ -297,10 +309,22 @@
           "markdownDescription": "Denies the check_prerequisites command without any pre-configured scope."
         },
         {
+          "description": "Denies the delete_installed_version command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-installed-version",
+          "markdownDescription": "Denies the delete_installed_version command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_manager_state command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-manager-state",
           "markdownDescription": "Denies the get_manager_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_omniscience_install_progress command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-omniscience-install-progress",
+          "markdownDescription": "Denies the get_omniscience_install_progress command without any pre-configured scope."
         },
         {
           "description": "Denies the get_output_log_path command without any pre-configured scope.",

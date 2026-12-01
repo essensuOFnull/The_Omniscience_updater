@@ -101,6 +101,61 @@ h2 {
   gap: 12px;
 }
 
+.installer-progress {
+  display: grid;
+  gap: 8px;
+}
+
+.installer-progress[hidden] {
+  display: none;
+}
+
+.installer-progress-track {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #252a35;
+}
+
+.installer-progress-indicator {
+  width: 35%;
+  height: 100%;
+  border-radius: inherit;
+  background: #9b8cff;
+}
+
+.installer-progress[data-state="running"][data-mode="indeterminate"] .installer-progress-indicator {
+  animation: installer-progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+.installer-progress[data-state="running"][data-mode="determinate"] .installer-progress-indicator {
+  animation: none;
+  transition: width 150ms linear;
+}
+
+.installer-progress[data-state="complete"] .installer-progress-indicator {
+  width: 100%;
+  background: #55c98b;
+}
+
+.installer-progress[data-state="error"] .installer-progress-indicator {
+  width: 100%;
+  background: #d65b69;
+}
+
+.installer-progress-label {
+  margin: 0;
+}
+
+@keyframes installer-progress-indeterminate {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(310%);
+  }
+}
+
 .grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -114,7 +169,8 @@ h2 {
   background: rgb(25 29 39 / 86%);
 }
 
-.panel.wide {
+.panel.wide,
+.installer-progress.wide {
   grid-column: 1 / -1;
 }
 
@@ -198,6 +254,12 @@ h2 {
   color: #9ca5b5;
   font-family: Consolas, "Cascadia Mono", monospace;
   font-size: 11px;
+}
+
+.installed-version-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
 }
 
 .field {
@@ -354,6 +416,15 @@ button.secondary {
   min-width: 150px;
   border: 1px solid #444c60;
   background: #252a38;
+}
+
+button.danger {
+  border: 1px solid #8e3d4b;
+  background: #542832;
+}
+
+button.danger:hover:not(:disabled) {
+  background: #703340;
 }
 
 button.small {

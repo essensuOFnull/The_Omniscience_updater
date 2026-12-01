@@ -11,6 +11,7 @@
   },
   "permissions": [
     "allow-is-github-artifact-installed",
-    "allow-install-github-artifact"
+    "allow-install-github-artifact",
+    "allow-get-omniscience-install-progress"
   ]
 }

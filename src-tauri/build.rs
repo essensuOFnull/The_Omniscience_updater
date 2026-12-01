@@ -6,6 +6,8 @@ fn main() {
             "get_output_log_path",
             "set_manager_state",
             "list_installed_versions",
+            "get_omniscience_install_progress",
+            "delete_installed_version",
             "check_prerequisites",
             "inspect_source",
             "prepare_release",

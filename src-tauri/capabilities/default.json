@@ -10,6 +10,8 @@
     "allow-get-output-log-path",
     "allow-set-manager-state",
     "allow-list-installed-versions",
+    "allow-get-omniscience-install-progress",
+    "allow-delete-installed-version",
     "allow-check-prerequisites",
     "allow-inspect-source",
     "allow-prepare-release",
