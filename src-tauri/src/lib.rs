@@ -459,6 +459,7 @@ fn run_capture(
     if let Some(directory) = current_dir {
         command.current_dir(directory);
     }
+    configure_hidden_console(&mut command);
     let output = command
         .output()
         .map_err(|error| format!("Could not start {}: {error}", program.display()))?;
@@ -472,6 +473,16 @@ fn run_capture(
         text.push_str(&stderr);
     }
     Ok((exit_code == 0, exit_code, text))
+}
+
+fn configure_hidden_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 }
 
 fn progress_percent(line: &str) -> Option<u8> {
@@ -536,6 +547,7 @@ fn run_capture_with_progress(
     if let Some(directory) = current_dir {
         command.current_dir(directory);
     }
+    configure_hidden_console(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", program.display()))?;
@@ -2251,7 +2263,8 @@ Write-Output $processIds.Count
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe");
-        let output = Command::new(powershell)
+        let mut command = Command::new(powershell);
+        command
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -2259,11 +2272,11 @@ Write-Output $processIds.Count
                 "-Command",
                 script,
             ])
-            .env("OMNISCIENCE_EXECUTABLE_PATHS", target_paths)
-            .output()
-            .map_err(|error| {
-                format!("Не удалось запустить PowerShell для завершения Omniscience: {error}")
-            })?;
+            .env("OMNISCIENCE_EXECUTABLE_PATHS", target_paths);
+        configure_hidden_console(&mut command);
+        let output = command.output().map_err(|error| {
+            format!("Не удалось запустить PowerShell для завершения Omniscience: {error}")
+        })?;
         if !output.status.success() {
             let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if details.is_empty() {
@@ -2352,10 +2365,13 @@ fn launch_omniscience_blocking(app: AppHandle, running: Arc<AtomicBool>) -> Resu
         ))
     } else {
         let executable = PathBuf::from(state.production_executable);
-        let launch_result = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        configure_hidden_console(&mut command);
+        let launch_result = command
             .spawn()
             .map_err(|error| format!("Не удалось запустить Prod: {error}"));
         running.store(false, Ordering::Release);
@@ -2595,7 +2611,8 @@ Write-Output $shortcutPath
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe");
-        let output = Command::new(powershell)
+        let mut command = Command::new(powershell);
+        command
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -2605,7 +2622,9 @@ Write-Output $shortcutPath
             ])
             .env("OMNISCIENCE_STARTUP_TARGET", &target)
             .env("OMNISCIENCE_STARTUP_ARGUMENTS", &arguments)
-            .env("OMNISCIENCE_STARTUP_WORKING_DIRECTORY", &working_directory)
+            .env("OMNISCIENCE_STARTUP_WORKING_DIRECTORY", &working_directory);
+        configure_hidden_console(&mut command);
+        let output = command
             .output()
             .map_err(|error| format!("Не удалось создать ярлык автозагрузки: {error}"))?;
         if !output.status.success() {
